@@ -12,9 +12,9 @@ Fill Notes is a G2 trade-journaling prototype that asks for a reason while a tra
 
 A Binance Spot testnet fill (or a synthetic fill used for demonstration) opens a short prompt on the glasses, for example `SELL 0.5 ETH @ 3,412 +$36.00` and `Why?`. Three rule-based reason tags appear. Swipe to select one and tap to save, or hold to dictate a short reason. An optional AI suggestion can add another tag; the wearer makes the choice.
 
-A five-second undo window comes before recording. Every note is written to a local JSON Lines (JSONL) file (`data/journal.jsonl`). With `JOURNAL=notion` and a Notion token and database id set, each note is also written to a Notion table; the local file is written first, so a Notion outage does not lose a note.
+A five-second undo window comes before recording. Every note is written to a local JSON Lines (JSONL) file (`data/journal.jsonl`). With `JOURNAL=notion` and a Notion token and database id set, each note is also written to a Notion table, after the local file. Known issue: while Notion writes fail, the server keeps retrying the oldest unsent note and adds another copy of it to the local file on each try; later notes reach neither place until a retry succeeds, and are lost if the server stops first. A Notion write still in progress at the next 250 ms check can also be duplicated, locally and in Notion; fast writes can be affected too while waiting notes are being sent. Duplicates distort the weekly pattern and, after a restart, the day PnL. The default `JOURNAL=jsonl` sends nothing to Notion, so this issue does not occur there.
 
-When realized daily losses reach a limit set by the user, the app asks whether to cancel all open testnet orders. Cancellation requires a confirming tap on the glasses. Filled positions remain, and nothing is sold.
+When realized daily losses reach a limit set by the user, the app asks whether to cancel all open testnet orders. The day total counts the fills the running server picks up plus those saved in the journal, so trades made while the server was stopped, and fills left unanswered before a restart, are not counted. Cancellation requires a confirming tap on the glasses. Filled positions remain, and nothing is sold.
 
 ## Who it is for
 
@@ -43,8 +43,8 @@ MCP below means Model Context Protocol, a standard way for AI agents to call too
 ```
 
 - Glasses app and server: the app uses the Even Hub SDK, Vite and TypeScript, runs in a WebView inside the Even Realities App, and pairs with its own server through a six-digit code.
-- Reason choices: rules pick three tags from take-profit, stop-loss, scale-in, scale-out, breakout, dip-buy and rebalance. An optional OpenAI-compatible LLM can add one tag suggestion (`AI: <tag>`). It never recommends trades.
-- Voice: speech-to-text is your own: a local Whisper server on the same machine (`server/scripts/stt_server.py`, small English model) or any OpenAI-compatible endpoint.
+- Reason choices: rules pick three tags from take-profit, stop-loss, scale-in, scale-out, breakout, dip-buy and rebalance. With `REASONER=openai-compatible`, an LLM writes all three tags instead (the rules are used if the call fails), and these are not marked as AI; the `AI: <tag>` mark appears only on a suggestion added through the MCP tool `propose_reason`. The LLM is asked to describe motives only, not to give trading advice.
+- Voice: speech-to-text is your own: a local Whisper server on the same machine (`server/scripts/stt_server.py`: Apple Silicon, needs `pip install mlx-whisper`; default model `mlx-community/whisper-base.en-mlx`, English) or any OpenAI-compatible endpoint.
 - Agent tools (MCP, Model Context Protocol, for AI agents): an agent can read notes, see weekly patterns, see the pending prompt and propose a reason. It cannot choose for the wearer.
 
 Glasses screens (green, text only, no font control):
@@ -70,11 +70,11 @@ npm --prefix server install
 npm --prefix server start
 #   prints a 6-digit pair code. First fill appears after ~3 s, then one every 20 s.
 
-# 2. glasses app
+# 2. glasses app (in a second terminal; keep 1 running)
 npm --prefix glasses install
 npm --prefix glasses run dev          # http://localhost:5173
 
-# 3. simulator (in another terminal, from the glasses folder)
+# 3. simulator (in a third terminal, from the repository root; keep 1 and 2 running)
 cd glasses && npx evenhub-simulator http://localhost:5173
 #   open the app's phone-side screen, enter http://localhost:8787 and the pair code
 #   (or load http://localhost:5173/?server=http://localhost:8787&pair=<code>)
@@ -103,7 +103,7 @@ Real device: the phone cannot reach `localhost` of your computer. Use your compu
 ## MCP (for AI agents)
 
 ```bash
-npm --prefix server run mcp      # stdio server; point your MCP client at this command
+npm --silent --prefix /absolute/path/to/fill-notes-g2/server run mcp      # stdio server; point your MCP client at this command
 ```
 
 Tools: `list_trades_with_notes`, `get_weekly_pattern`, `get_pending_prompt`, `propose_reason`.
@@ -160,7 +160,7 @@ Not verified yet:
 | `FILL_SOURCE` | `replay` | `replay` or `binance-testnet` |
 | `REASONER` | `rules` | `rules` (offline) or `openai-compatible` (falls back to rules on any error) |
 | `STT` | `none` | `none` (voice answers 501), `openai-compatible`, `local-http` (POSTs WAV to `STT_BASE_URL`, default `http://127.0.0.1:8796`, e.g. `server/scripts/stt_server.py`) or `local-command` (`STT_COMMAND` + `STT_ARGS`, reads the transcript from stdout) |
-| `JOURNAL` | `jsonl` | `jsonl` or `notion` (Notion also mirrors every row to the local JSONL) |
+| `JOURNAL` | `jsonl` | `jsonl` or `notion` (`notion` writes each row to the local JSONL before sending it; see the known issue under "What it does") |
 | `DAILY_LOSS_LIMIT_USD` | `200` | day loss that triggers the limit screen (0 disables) |
 | `DATA_DIR` | `./data` | pair code and journal |
 | `BINANCE_TESTNET_API_KEY`, `BINANCE_TESTNET_API_SECRET` | none | testnet keys (server only) |
