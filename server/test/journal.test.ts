@@ -1,6 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
-import { afterAll, describe, expect, it } from 'vitest'
+import { afterAll, describe, expect, it, vi } from 'vitest'
 import { weeklyPattern } from '../src/analytics.ts'
 import { JsonlJournal, NotionJournal, notionProperties, readJournalFile } from '../src/journal.ts'
 import type { JournalEntry } from '../src/types.ts'
@@ -64,7 +64,16 @@ describe('Notion journal (no network)', () => {
       return new Response('{}', { status: 500 })
     }
     const j = new NotionJournal(path.join(dir, 'c'), { token: 'test-token', databaseId: 'test-db', fetchImpl: fakeFetch })
-    await expect(j.append(entry())).rejects.toThrow('Notion HTTP 500')
+    await expect(j.append(entry())).resolves.toBeUndefined()
+    expect(calls).toHaveLength(0)
+    expect(await j.readAll()).toHaveLength(1)
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      await j.sync()
+      expect(log).toHaveBeenCalledWith(expect.stringContaining('Notion HTTP 500'))
+    } finally {
+      log.mockRestore()
+    }
     expect(calls[0]!.url).toBe('https://api.notion.com/v1/pages')
     expect(calls[0]!.auth).toBe('Bearer test-token')
     expect(calls[0]!.body.parent.database_id).toBe('test-db')
