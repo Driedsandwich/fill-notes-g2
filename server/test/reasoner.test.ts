@@ -1,3 +1,5 @@
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { describe, expect, it } from 'vitest'
 import { TAGS, openAICompatibleReasoner, parseLlmReasons, rulesReasons } from '../src/reasoner.ts'
 import { mkFill } from './helpers.ts'
@@ -49,4 +51,28 @@ describe('openAICompatibleReasoner', () => {
     expect(parseLlmReasons('[{"tag":"a"},{"tag":"a"},{"tag":"b"}]')).toBeNull()
     expect(parseLlmReasons('x [{"tag":"a"},{"tag":"b"},{"tag":"c"},{"tag":"d"}] y')).toHaveLength(3)
   })
+})
+
+/** A loopback server that sends the headers and the first bytes, then stops. `silent` never answers at all. */
+async function stalledServer(silent = false): Promise<{ url: string; close: () => void }> {
+  const server = createServer((_req, res) => {
+    if (silent) return
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.write('{"')
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, close: () => { server.closeAllConnections(); server.close() } }
+}
+
+describe('openAICompatibleReasoner: time limit', () => {
+  it('falls back to the rules when the body stops halfway', async () => {
+    const s = await stalledServer()
+    try {
+      const r = openAICompatibleReasoner({ baseUrl: s.url, apiKey: 'test-key', model: 'm', timeoutMs: 200 })
+      const f = mkFill({ id: 'a', pnl: 36 })
+      expect(await r(f, [])).toEqual(rulesReasons(f, []))
+    } finally {
+      s.close()
+    }
+  }, 3000)
 })
