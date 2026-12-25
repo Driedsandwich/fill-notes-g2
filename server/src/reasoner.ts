@@ -105,23 +105,17 @@ export function openAICompatibleReasoner(opts: OpenAICompatOptions): Reasoner {
         `. Recent fills: ${history || 'none'}. ` +
         'List exactly 3 short, plausible motives the trader may have had, as a JSON array of objects ' +
         '{"tag":"kebab-case-max-20-chars","label":"max 6 words"}. Describe motives only; do not give trading advice. Output JSON only.'
-      const ctrl = new AbortController()
-      const timer = setTimeout(() => ctrl.abort(), opts.timeoutMs ?? 8000)
-      let res: Response
-      try {
-        res = await doFetch(`${opts.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
-          method: 'POST',
-          headers: { 'content-type': 'application/json', authorization: `Bearer ${opts.apiKey}` },
-          body: JSON.stringify({
-            model: opts.model,
-            temperature: 0.3,
-            messages: [{ role: 'user', content: prompt }],
-          }),
-          signal: ctrl.signal,
-        })
-      } finally {
-        clearTimeout(timer)
-      }
+      const res = await doFetch(`${opts.baseUrl.replace(/\/+$/, '')}/chat/completions`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json', authorization: `Bearer ${opts.apiKey}` },
+        body: JSON.stringify({
+          model: opts.model,
+          temperature: 0.3,
+          messages: [{ role: 'user', content: prompt }],
+        }),
+        // one limit for the whole answer: the headers and the body
+        signal: AbortSignal.timeout(opts.timeoutMs ?? 8000),
+      })
       if (!res.ok) throw new Error(`LLM HTTP ${res.status}`)
       const json = (await res.json()) as { choices?: { message?: { content?: string } }[] }
       const parsed = parseLlmReasons(json.choices?.[0]?.message?.content ?? '')

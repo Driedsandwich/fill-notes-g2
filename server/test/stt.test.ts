@@ -1,3 +1,5 @@
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { describe, expect, it } from 'vitest'
 import { openAICompatibleTranscriber, pcmToWav } from '../src/stt.ts'
 
@@ -60,4 +62,54 @@ describe('stt: local http server', () => {
     expect(await t!(new Uint8Array(3200))).toBe('took profit at resistance')
     expect(seen).toEqual({ url: 'http://127.0.0.1:8796/transcribe', len: 3244, type: 'audio/wav' })
   })
+})
+
+/** A loopback server that sends the headers and the first bytes, then stops. `silent` never answers at all. */
+async function stalledServer(silent = false): Promise<{ url: string; close: () => void }> {
+  const server = createServer((_req, res) => {
+    if (silent) return
+    res.writeHead(200, { 'content-type': 'application/json' })
+    res.write('{"')
+  })
+  await new Promise<void>((r) => server.listen(0, '127.0.0.1', r))
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, close: () => { server.closeAllConnections(); server.close() } }
+}
+
+describe('stt: time limit', () => {
+  it('openAICompatibleTranscriber: gives up when the body stops halfway', async () => {
+    const s = await stalledServer(false)
+    try {
+      const t = openAICompatibleTranscriber({ baseUrl: s.url, apiKey: 'test-key', model: 'm', timeoutMs: 200 })!
+      await expect(t(new Uint8Array(100))).rejects.toThrow(/timeout/i)
+    } finally {
+      s.close()
+    }
+  }, 3000)
+  it('openAICompatibleTranscriber: gives up when nothing is answered', async () => {
+    const s = await stalledServer(true)
+    try {
+      const t = openAICompatibleTranscriber({ baseUrl: s.url, apiKey: 'test-key', model: 'm', timeoutMs: 200 })!
+      await expect(t(new Uint8Array(100))).rejects.toThrow(/timeout/i)
+    } finally {
+      s.close()
+    }
+  }, 3000)
+  it('localHttpTranscriber: gives up when the body stops halfway', async () => {
+    const s = await stalledServer(false)
+    try {
+      const t = localHttpTranscriber({ baseUrl: s.url, timeoutMs: 200 })!
+      await expect(t(new Uint8Array(100))).rejects.toThrow(/timeout/i)
+    } finally {
+      s.close()
+    }
+  }, 3000)
+  it('localHttpTranscriber: gives up when nothing is answered', async () => {
+    const s = await stalledServer(true)
+    try {
+      const t = localHttpTranscriber({ baseUrl: s.url, timeoutMs: 200 })!
+      await expect(t(new Uint8Array(100))).rejects.toThrow(/timeout/i)
+    } finally {
+      s.close()
+    }
+  }, 3000)
 })

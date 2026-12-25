@@ -29,7 +29,11 @@ export interface SttOptions {
   apiKey: string
   model: string
   fetchImpl?: FetchLike
+  /** Limit for the whole request, the answer's body included. */
+  timeoutMs?: number
 }
+
+const DEFAULT_TIMEOUT_MS = 60000
 
 export function openAICompatibleTranscriber(opts: SttOptions): Transcriber {
   const doFetch: FetchLike = opts.fetchImpl ?? ((u, i) => fetch(u, i))
@@ -41,6 +45,7 @@ export function openAICompatibleTranscriber(opts: SttOptions): Transcriber {
       method: 'POST',
       headers: { authorization: `Bearer ${opts.apiKey}` },
       body: form,
+      signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
     })
     if (!res.ok) throw new Error(`STT HTTP ${res.status}`)
     const json = (await res.json()) as { text?: string }
@@ -67,7 +72,7 @@ export function localCommandTranscriber(opts: LocalCommandOptions): Transcriber 
     try {
       await writeFile(wav, pcmToWav(pcm))
       const out = await new Promise<string>((resolve, reject) => {
-        execFile(opts.command, [...(opts.args ?? []), wav], { timeout: opts.timeoutMs ?? 60000, maxBuffer: 1 << 20 }, (err, stdout) =>
+        execFile(opts.command, [...(opts.args ?? []), wav], { timeout: opts.timeoutMs ?? DEFAULT_TIMEOUT_MS, maxBuffer: 1 << 20 }, (err, stdout) =>
           err ? reject(new Error(`STT command failed: ${err.message}`)) : resolve(String(stdout)),
         )
       })
@@ -81,6 +86,7 @@ export function localCommandTranscriber(opts: LocalCommandOptions): Transcriber 
 export interface LocalHttpOptions {
   baseUrl: string
   fetchImpl?: FetchLike
+  timeoutMs?: number
 }
 
 /** Speech-to-text through the local server in scripts/stt_server.py (keeps the model warm; 127.0.0.1 only). */
@@ -91,6 +97,7 @@ export function localHttpTranscriber(opts: LocalHttpOptions): Transcriber {
       method: 'POST',
       headers: { 'content-type': 'audio/wav' },
       body: Buffer.from(pcmToWav(pcm)),
+      signal: AbortSignal.timeout(opts.timeoutMs ?? DEFAULT_TIMEOUT_MS),
     })
     if (!res.ok) throw new Error(`STT HTTP ${res.status}`)
     const json = (await res.json()) as { text?: string }
