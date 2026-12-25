@@ -2,15 +2,37 @@ import fs from 'node:fs'
 import path from 'node:path'
 import type { FetchLike, Journal, JournalEntry } from './types.ts'
 
+const NOTION_REQUEST_TIMEOUT_MS = 10_000
+const NOTION_SHUTDOWN_TIMEOUT_MS = 2_000
+
 export class JsonlJournal implements Journal {
   readonly file: string
-  constructor(dir: string) {
+  private appendStart?: number
+
+  constructor(dir: string, private options: { recoverPartialAppends?: boolean } = {}) {
     this.file = path.join(dir, 'journal.jsonl')
   }
 
   async append(entry: JournalEntry): Promise<void> {
     fs.mkdirSync(path.dirname(this.file), { recursive: true })
-    fs.appendFileSync(this.file, JSON.stringify(entry) + '\n', { encoding: 'utf8', mode: 0o600 })
+    const line = JSON.stringify(entry) + '\n'
+    this.rollbackAppend()
+    if (this.options.recoverPartialAppends) this.appendStart = fs.statSync(this.file, { throwIfNoEntry: false })?.size ?? 0
+    try {
+      fs.appendFileSync(this.file, line, { encoding: 'utf8', mode: 0o600 })
+      this.appendStart = undefined
+    } catch (err) {
+      this.rollbackAppend()
+      throw err
+    }
+  }
+
+  private rollbackAppend(): void {
+    if (this.appendStart === undefined) return
+    // A failed append can leave a partial line. Keep the offset if truncation also fails.
+    const size = fs.statSync(this.file, { throwIfNoEntry: false })?.size ?? 0
+    if (size > this.appendStart) fs.truncateSync(this.file, this.appendStart)
+    this.appendStart = undefined
   }
 
   async readAll(): Promise<JournalEntry[]> {
@@ -58,22 +80,77 @@ export interface NotionOptions {
   fetchImpl?: FetchLike
 }
 
-/** Writes to Notion and mirrors every entry into the local JSONL (the MCP tools and weekly pattern read the local file). */
+/** Saves notes to local JSONL and queues them for ordered delivery to Notion. */
 export class NotionJournal implements Journal {
   private local: JsonlJournal
   private doFetch: FetchLike
+  private pending: JournalEntry[] = []
+  private delivery?: Promise<void>
+  private request?: AbortController
+  private shutdownTimedOut = false
+
   constructor(
     dir: string,
     private opts: NotionOptions,
   ) {
-    this.local = new JsonlJournal(dir)
+    this.local = new JsonlJournal(dir, { recoverPartialAppends: true })
     this.doFetch = opts.fetchImpl ?? ((u, i) => fetch(u, i))
   }
 
   async append(entry: JournalEntry): Promise<void> {
-    await this.local.append(entry) // local copy first so a Notion outage never loses a note
+    await this.local.append(entry)
+    this.pending.push(entry)
+  }
+
+  sync(): Promise<void> {
+    if (this.shutdownTimedOut || !this.pending.length) return Promise.resolve()
+    this.delivery ??= Promise.resolve().then(() => this.deliver()).finally(() => {
+      this.delivery = undefined
+    })
+    return this.delivery
+  }
+
+  async flush(): Promise<void> {
+    const delivery = this.sync()
+    if (!this.delivery) return
+    let timer: ReturnType<typeof setTimeout> | undefined
+    try {
+      const deadline = new Promise<void>((resolve) => {
+        timer = setTimeout(() => {
+          this.shutdownTimedOut = true
+          this.request?.abort()
+          resolve()
+        }, NOTION_SHUTDOWN_TIMEOUT_MS)
+      })
+      await Promise.race([delivery, deadline])
+    } finally {
+      clearTimeout(timer)
+    }
+    if (this.pending.length) console.error(`[journal] stopping with ${this.pending.length} note(s) not sent to Notion`)
+  }
+
+  private async deliver(): Promise<void> {
+    while (!this.shutdownTimedOut && this.pending.length) {
+      const controller = new AbortController()
+      this.request = controller
+      const timer = setTimeout(() => controller.abort(), NOTION_REQUEST_TIMEOUT_MS)
+      try {
+        await this.send(this.pending[0]!, controller.signal)
+        this.pending.shift()
+      } catch (err) {
+        console.error(`[journal] Notion delivery failed: ${(err as Error).message}`)
+        return
+      } finally {
+        clearTimeout(timer)
+        this.request = undefined
+      }
+    }
+  }
+
+  private async send(entry: JournalEntry, signal: AbortSignal): Promise<void> {
     const res = await this.doFetch('https://api.notion.com/v1/pages', {
       method: 'POST',
+      signal,
       headers: {
         authorization: `Bearer ${this.opts.token}`,
         'notion-version': '2022-06-28',

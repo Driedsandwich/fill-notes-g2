@@ -6,6 +6,8 @@ import { systemClock } from './types.ts'
 export const UNDO_WINDOW_MS = 5000
 const MAX_FILLS = 500
 const MAX_PROMPTS = 20
+const LOCAL_RETRY_MS = 250
+const LOCAL_SHUTDOWN_ATTEMPTS = 40 // 10 s
 
 export class VoiceUnavailableError extends Error {
   constructor() {
@@ -66,6 +68,8 @@ export class Engine {
   private saved: Saved | null = null
   private committed: JournalEntry[] = []
   private outbox: JournalEntry[] = []
+  private localFlush?: Promise<void>
+  private closing = false
   private dismissedDay: string | null = null
   private cancelledDay: string | null = null
   private cancelledCount = 0
@@ -183,6 +187,7 @@ export class Engine {
       throw new ConflictError('reasonIndex out of range or text empty')
     }
     await this.commitSaved() // an earlier note still inside its undo window is final now
+    if (this.closing) throw new ConflictError('server is shutting down')
     this.prompts.splice(idx, 1)
     const f = prompt.fill
     const entry: JournalEntry = {
@@ -220,18 +225,25 @@ export class Engine {
     await this.flushOutbox()
   }
 
-  private async flushOutbox(): Promise<void> {
-    while (this.outbox.length) {
-      const e = this.outbox[0]!
+  private flushOutbox(): Promise<void> {
+    this.localFlush ??= Promise.resolve().then(async () => {
       try {
-        await this.deps.journal.append(e)
-      } catch (err) {
-        console.error(`[journal] append failed, will retry: ${(err as Error).message}`)
-        return
+        while (this.outbox.length) {
+          const e = this.outbox[0]!
+          try {
+            await this.deps.journal.append(e)
+          } catch (err) {
+            console.error(`[journal] append failed, will retry: ${(err as Error).message}`)
+            return
+          }
+          this.outbox.shift()
+          this.committed.push(e)
+        }
+      } finally {
+        this.localFlush = undefined
       }
-      this.outbox.shift()
-      this.committed.push(e)
-    }
+    })
+    return this.localFlush
   }
 
   /** Call regularly (and in tests with a fake clock). Commits notes whose undo window has closed. */
@@ -242,12 +254,21 @@ export class Engine {
     } else if (this.outbox.length) {
       await this.flushOutbox()
     }
+    if (!this.closing) void this.deps.journal.sync?.()
   }
 
   /** Commit everything now (shutdown). */
   async flush(): Promise<void> {
     await this.commitSaved()
     await this.flushOutbox()
+    if (this.deps.journal.flush) {
+      for (let i = 0; this.outbox.length && i < LOCAL_SHUTDOWN_ATTEMPTS; i++) {
+        await new Promise<void>((resolve) => setTimeout(resolve, LOCAL_RETRY_MS))
+        await this.flushOutbox()
+      }
+      if (this.outbox.length) console.error(`[journal] stopping with ${this.outbox.length} note(s) not saved`)
+      await this.deps.journal.flush()
+    }
   }
 
   async voice(pcm: Uint8Array, fillId?: string): Promise<{ text: string; state: PublicState }> {
@@ -297,6 +318,8 @@ export class Engine {
   }
 
   async close(): Promise<void> {
+    // Stop accepting notes while the Notion journal drains on shutdown.
+    if (this.deps.journal.flush) this.closing = true
     this.deps.source.stop()
     await this.flush()
   }

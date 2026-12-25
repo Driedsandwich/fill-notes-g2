@@ -34,8 +34,13 @@ export interface JournalEntry {
 }
 
 export interface Journal {
+  /** Persist one entry locally. */
   append(entry: JournalEntry): Promise<void>
   readAll(): Promise<JournalEntry[]>
+  /** Attempt to deliver locally saved entries to a remote journal. */
+  sync?(): Promise<void>
+  /** Give remote delivery a bounded amount of time during shutdown. */
+  flush?(): Promise<void>
 }
 
 /** Where fills come from. `start` pushes each *new* fill to `onFill`. */
