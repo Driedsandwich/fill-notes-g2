@@ -10,13 +10,13 @@ TESTNET ONLY. No real money is touched. Nothing here is trading advice: the reas
 
 Fill Notes is a G2 trade-journaling prototype that asks for a reason while a trade is still fresh.
 
-A Binance Spot testnet fill (or a synthetic fill used for demonstration) opens a short prompt on the glasses, for example `SELL 0.5 ETH @ 3,412 +$36.00` and `Why?`. Three rule-based reason tags appear. Swipe to select one and tap to save, or hold to dictate a short reason. An optional AI suggestion can add another tag; the wearer makes the choice.
+A Binance Spot testnet fill (or a synthetic fill used for demonstration) opens a short prompt on the glasses, for example `SELL 0.5 ETH @ 3,412 +$36.00` and `Why?`. Three rule-based reason tags appear. Swipe to select one and tap to save, or hold to dictate a short reason for the fill displayed when you start holding. If you change the connection settings before the recording is sent, the app discards it. An optional AI suggestion can add another tag; the wearer makes the choice.
 
-A five-second undo window comes before recording. Confirmed notes are written to a local JSON Lines (JSONL) file (`data/journal.jsonl`), one row each. The default `JOURNAL=jsonl` only writes locally. With `JOURNAL=notion` and a Notion token and database ID, the server also sends locally saved notes to Notion in order, one request at a time. It retries failed deliveries while running, and local saves continue during a Notion outage. In Notion mode, shutdown retries pending local writes for about ten seconds, reports how many notes could not be saved, then waits up to two seconds for Notion delivery and reports how many notes were not sent.
+A five-second undo window comes before recording. Confirmed notes are written to a local JSON Lines (JSONL) file (`data/journal.jsonl`), one row each. The default `JOURNAL=jsonl` only writes locally. If a write stops partway through, the server rolls it back before retrying. With `JOURNAL=notion` and a Notion token and database ID, the server also sends locally saved notes to Notion in order, one request at a time. It retries failed deliveries while running, and local saves continue during a Notion outage. In Notion mode, shutdown retries pending local writes for about ten seconds, reports how many notes could not be saved, then waits up to two seconds for Notion delivery and reports how many notes were not sent.
 
 **Known issue.** If a delivery fails or times out after Notion creates a page, a retry can create a duplicate page. If Notion keeps rejecting a note, for example because a column is missing, later notes are not sent until that one succeeds; they are still saved locally. The delivery queue is held in memory. Notes still waiting at shutdown remain in the local JSONL and are not sent automatically on restart. Existing duplicate rows from older versions remain in the local file and can still affect totals.
 
-When realized daily losses reach a limit set by the user, the app asks whether to cancel all open testnet orders. The day total counts the fills the running server picks up plus those saved in the journal, so trades made while the server was stopped, and fills left unanswered before a restart, are not counted. Cancellation requires a confirming tap on the glasses. Filled positions remain, and nothing is sold.
+When realized daily losses reach a limit set by the user, the app asks whether to cancel all open testnet orders. The total uses the server's local calendar day and includes every fill the running server picks up for that day, plus those saved in the journal. Trades made while the server was stopped and fills left unanswered before a restart are excluded. Cancellation requires a confirming tap on the glasses. If any symbol returns an error or an invalid cancellation response, the app reports a failure. Orders on other symbols may already have been cancelled. Filled positions remain, and nothing is sold.
 
 ## Who it is for
 
@@ -89,6 +89,7 @@ npm --prefix server test              # vitest, offline
 npm --prefix server run typecheck
 npm --prefix glasses run build
 npm --prefix glasses run pack         # -> glasses/fill-notes.ehpk (.ehpk = Even Hub app package)
+npm --prefix glasses test             # offline microphone event tests
 npm --prefix glasses run check:pages  # offline screen/container rule check
 ```
 
@@ -100,7 +101,7 @@ Real device: the phone cannot reach `localhost` of your computer. Use your compu
 
 1. Create testnet API keys at https://testnet.binance.vision (testnet keys only, never real-account keys).
 2. Put them in a local `.env` (copy `env.example`, which has names only). Set `FILL_SOURCE=binance-testnet`.
-3. The first poll is a baseline: your existing testnet history builds the average cost but raises no questions. Only fills after that start a question.
+3. The first successful poll for each symbol is its baseline. Existing testnet history builds the average cost. Only fills after that start a question. If polling a symbol fails, fills from the other symbols are still processed.
 
 ## MCP (for AI agents)
 
@@ -186,7 +187,7 @@ Every route except `GET /api/health` needs `Authorization: Pair <6-digit code>`.
 | `GET /api/events` | Server-Sent Events: a `state` event on every change (read with fetch streaming, because `EventSource` cannot send headers) |
 | `POST /api/note` | `{fillId, reasonIndex}` or `{fillId, text}` |
 | `POST /api/undo` | undo the last note within 5 seconds |
-| `POST /api/voice` | raw 16 kHz 16-bit mono PCM body; transcribed and saved as a note |
+| `POST /api/voice` | raw 16 kHz 16-bit mono PCM body. Pass `?fillId=…` to select the fill. If omitted, the server uses the pending question at the front of the queue. |
 | `POST /api/limit/cancel-all` | cancel open testnet orders; refused unless the daily limit is reached |
 | `POST /api/limit/dismiss` | "not now" for the rest of the day |
 | `GET /api/pending`, `POST /api/propose` | used by the MCP tools |

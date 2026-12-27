@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
+import { Engine } from '../src/engine.ts'
+import { rulesReasoner } from '../src/reasoner.ts'
 import { BinanceTestnetSource, hmacSha256Hex, mergeByOrder, signQuery, type RawTrade } from '../src/sources/binance.ts'
-import { FakeClock } from './helpers.ts'
+import { FakeClock, MemJournal, mkFill } from './helpers.ts'
 
 // Expected values were produced independently with: printf '%s' <message> | openssl dgst -sha256 -hmac 'test-secret'
 describe('HMAC SHA256 signing', () => {
@@ -56,6 +58,39 @@ describe('BinanceTestnetSource with an injected fetch', () => {
     expect(calls[1]!.url).toContain('fromId=2')
   })
 
+  it.each(['BTCUSDT', 'ETHUSDT'])('delivers fills for healthy symbols when %s refuses a poll', async (failedSymbol) => {
+    const symbols = ['BTCUSDT', 'ETHUSDT']
+    const healthySymbol = symbols.find((symbol) => symbol !== failedSymbol)!
+    let reject = false
+    const fetchImpl = async (url: string) => {
+      const { searchParams } = new URL(url)
+      if (!searchParams.has('fromId')) return Response.json([trade(1, 10, '3000', '1', true)])
+      if (reject && searchParams.get('symbol') === failedSymbol) return new Response(null, { status: 503 })
+      return Response.json(searchParams.get('fromId') === '2' ? [trade(2, 11, '3200', '1', false)] : [])
+    }
+    const src = new BinanceTestnetSource({ apiKey: 'k', apiSecret: 's', symbols, pollMs: 5000, fetchImpl })
+    const fills: unknown[] = []
+    try {
+      await src.start((fill) => fills.push(fill))
+      expect(fills).toHaveLength(0)
+      reject = true
+      await expect(src.pollOnce()).rejects.toThrow(/503/)
+      const duringFailure = [...fills]
+
+      reject = false
+      await src.pollOnce()
+      expect({ duringFailure, afterRecovery: fills }).toEqual({
+        duringFailure: [expect.objectContaining({ symbol: healthySymbol, pnl: 200 })],
+        afterRecovery: [
+          expect.objectContaining({ symbol: healthySymbol, pnl: 200 }),
+          expect.objectContaining({ symbol: failedSymbol, pnl: 200 }),
+        ],
+      })
+    } finally {
+      src.stop()
+    }
+  })
+
   it('cancel-all uses DELETE /openOrders per symbol and counts cancelled orders', async () => {
     const calls: { url: string; method: string }[] = []
     const fetchImpl = async (url: string, init?: RequestInit) => {
@@ -73,4 +108,42 @@ describe('BinanceTestnetSource with an injected fetch', () => {
     const src = new BinanceTestnetSource({ apiKey: 'k', apiSecret: 's', symbols: ['ETHUSDT'], pollMs: 1, fetchImpl, clock: new FakeClock(1) })
     expect(await src.cancelAllOpenOrders()).toBe(0)
   })
+
+  it('accepts a cancellation response that includes an order list', async () => {
+    const source = new BinanceTestnetSource({
+      apiKey: 'k', apiSecret: 's', symbols: ['ETHUSDT'], pollMs: 1, clock: new FakeClock(1),
+      fetchImpl: async () => Response.json([{ orderId: 1 }, { orderListId: 12, orders: [{ orderId: 2 }, { orderId: 3 }] }]),
+    })
+    expect(await source.cancelAllOpenOrders()).toBe(2)
+  })
+
+  it.each([{ error: 'temporarily unavailable' }, 'temporarily unavailable', [[null, { error: 'unavailable' }]]])(
+    'does not mark orders cancelled after an unexpected successful response: %j',
+    async (unexpected) => {
+      const clock = new FakeClock(Date.UTC(2026, 10, 24, 12))
+      let body: unknown = unexpected
+      const attempted: string[] = []
+      let btcOpen = true
+      const fetchImpl = async (url: string) => {
+        const symbol = new URL(url).searchParams.get('symbol')!
+        attempted.push(symbol)
+        if (symbol === 'ETHUSDT') return Response.json(body)
+        if (!btcOpen) return Response.json({ code: -2011 }, { status: 400 })
+        btcOpen = false
+        return Response.json([{ orderId: 19 }])
+      }
+      const source = new BinanceTestnetSource({ apiKey: 'k', apiSecret: 's', symbols: ['ETHUSDT', 'BTCUSDT'], pollMs: 5000, fetchImpl, clock })
+      const engine = new Engine({ source, reasoner: rulesReasoner, transcriber: null, journal: new MemJournal(), limitUsd: 200, clock })
+      await engine.ingest(mkFill({ id: 'loss', time: clock.now(), pnl: -250 }))
+      await engine.note({ fillId: 'loss', reasonIndex: 0 })
+      await engine.flush()
+
+      await expect(engine.cancelAll()).rejects.toThrow(/invalid.*response/i)
+      expect(engine.getState()).toMatchObject({ mode: 'limit', limit: { cancelled: false, cancelledCount: 0 } })
+      expect(attempted).toEqual(['ETHUSDT', 'BTCUSDT'])
+
+      body = [{ orderId: 42 }]
+      await expect(engine.cancelAll()).resolves.toMatchObject({ cancelled: 1, state: { limit: { cancelled: true } } })
+    },
+  )
 })

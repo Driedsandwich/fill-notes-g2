@@ -71,9 +71,8 @@ export class Api {
   undo(): Promise<ServerState> {
     return this.call('POST', '/api/undo')
   }
-  voice(pcm: Uint8Array, fillId?: string): Promise<{ text: string; state: ServerState }> {
-    const q = fillId ? `?fillId=${encodeURIComponent(fillId)}` : ''
-    return this.call('POST', `/api/voice${q}`, pcm as BodyInit, 'application/octet-stream')
+  voice(pcm: Uint8Array, fillId: string): Promise<{ text: string; state: ServerState }> {
+    return this.call('POST', `/api/voice?fillId=${encodeURIComponent(fillId)}`, pcm as BodyInit, 'application/octet-stream')
   }
   cancelAll(): Promise<{ cancelled: number; state: ServerState }> {
     return this.call('POST', '/api/limit/cancel-all')
@@ -91,6 +90,7 @@ export class Api {
         ctrl = new AbortController()
         try {
           const res = await fetch(this.url('/api/events'), { headers: this.headers(), signal: ctrl.signal })
+          if (stopped) return
           if (!res.ok || !res.body) throw new ApiError(res.status, 'events failed')
           onStatus(true)
           const reader = res.body.getReader()
@@ -98,6 +98,7 @@ export class Api {
           let buf = ''
           for (;;) {
             const { value, done } = await reader.read()
+            if (stopped) return
             if (done) break
             buf += dec.decode(value, { stream: true })
             let i: number
@@ -118,9 +119,11 @@ export class Api {
         if (stopped) return
         onStatus(false)
         await new Promise((r) => setTimeout(r, 3000))
+        if (stopped) return
         // after a gap, re-read the state so nothing is missed
         try {
-          onState(await this.state())
+          const state = await this.state()
+          if (!stopped) onState(state)
         } catch {
           // still offline
         }
