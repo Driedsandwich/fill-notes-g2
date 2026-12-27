@@ -2,9 +2,11 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { afterAll, describe, expect, it, vi } from 'vitest'
 import { weeklyPattern } from '../src/analytics.ts'
+import { Engine } from '../src/engine.ts'
 import { JsonlJournal, NotionJournal, notionProperties, readJournalFile } from '../src/journal.ts'
+import { rulesReasoner } from '../src/reasoner.ts'
 import type { JournalEntry } from '../src/types.ts'
-import { rmTmp, tmpDir } from './helpers.ts'
+import { FakeClock, FakeSource, mkFill, rmTmp, tmpDir } from './helpers.ts'
 
 const dir = tmpDir()
 afterAll(() => rmTmp(dir))
@@ -44,6 +46,47 @@ describe('JsonlJournal', () => {
     const f = path.join(dir, 'b.jsonl')
     fs.writeFileSync(f, JSON.stringify(entry()) + '\n{broken\n' + JSON.stringify(entry({ fillId: 'f3' })) + '\n')
     expect(readJournalFile(f).map((e) => e.fillId)).toEqual(['f1', 'f3'])
+  })
+  it.each(['', '\n{"fillId":"torn'])('appends after an old journal without a final newline (%j)', async (suffix) => {
+    const journal = new JsonlJournal(path.join(dir, suffix ? 'torn' : 'no-newline'))
+    const previous = entry({ note: '利確 📈' })
+    const next = entry({ fillId: 'f2', note: '押し目で追加' })
+    await journal.append(previous)
+    fs.writeFileSync(journal.file, JSON.stringify(previous) + suffix)
+
+    await journal.append(next)
+
+    expect(await journal.readAll()).toEqual([previous, next])
+  })
+
+  it('preserves the default local journal when a partial append is retried', async () => {
+    const journal = new JsonlJournal(path.join(dir, 'partial'))
+    const existing = entry()
+    await journal.append(existing)
+    const clock = new FakeClock(existing.time)
+    const engine = new Engine({ source: new FakeSource(), reasoner: rulesReasoner, transcriber: null, journal, limitUsd: 200, clock })
+    await engine.init()
+    await engine.ingest(mkFill({ id: 'f2', time: clock.now() }))
+    const note = '利確 📈\n抵抗線に到達'
+    await engine.note({ fillId: 'f2', text: note })
+
+    const append = fs.appendFileSync
+    const write = vi.spyOn(fs, 'appendFileSync').mockImplementationOnce((file, data, options) => {
+      append(file, String(data).slice(0, 10), options)
+      throw new Error('simulated disk failure after a partial append')
+    })
+    try {
+      clock.advance(5000)
+      await engine.tick()
+      await engine.tick()
+    } finally {
+      write.mockRestore()
+    }
+
+    expect(await new JsonlJournal(path.dirname(journal.file)).readAll()).toEqual([
+      existing,
+      expect.objectContaining({ fillId: 'f2', reason: 'custom', note }),
+    ])
   })
 })
 

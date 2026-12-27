@@ -19,6 +19,12 @@ export interface App {
   dispose(): void
 }
 
+interface Recording {
+  fillId: string
+  chunks: Uint8Array[]
+  bytes: number
+}
+
 function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
   return Promise.race([p, new Promise<T>((_, rej) => setTimeout(() => rej(new Error('bridge call timed out')), ms))])
 }
@@ -26,6 +32,7 @@ function withTimeout<T>(p: Promise<T>, ms: number): Promise<T> {
 export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsUi): App {
   const api = new Api(initial)
   let state: ServerState | null = null
+  let stateFromServer = false
   let online = false
   let flash = ''
   let flashTimer: ReturnType<typeof setTimeout> | null = null
@@ -33,13 +40,13 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
   let last: Screen | null = null
   let stopSub: (() => void) | null = null
 
-  let recording = false
-  let chunks: Uint8Array[] = []
-  let recBytes = 0
+  let recording: Recording | null = null
+  let connectionVersion = 0
 
-  // Everything shown must survive a background trip: the last state and the connection flag are replayed after restore.
+  // A restored screen can be displayed while we wait for live state from the configured server.
   setBackgroundState('fillnotes', () => ({ state: state as unknown as Record<string, unknown> | null, flash }))
   onBackgroundRestore('fillnotes', (saved) => {
+    if (stateFromServer) return
     state = (saved.state as ServerState | null) ?? state
     scheduleRender()
   })
@@ -106,6 +113,7 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
 
   function accept(s: ServerState): void {
     state = s
+    stateFromServer = true
     scheduleRender()
   }
 
@@ -129,14 +137,16 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
     )
   }
 
-  async function guarded<T>(fn: () => Promise<T>, fail: string): Promise<T | undefined> {
+  async function guarded<T>(fn: () => Promise<T>, apply: (result: T) => void, fail: string): Promise<void> {
+    const startedOn = connectionVersion
     try {
-      return await fn()
+      const result = await fn()
+      if (startedOn === connectionVersion) apply(result)
     } catch (e) {
+      if (startedOn !== connectionVersion) return
       if (e instanceof ApiError && e.status === 401) setFlash('Wrong pair code')
       else if (e instanceof ApiError && e.status === 409) setFlash(e.message.slice(0, 40))
       else setFlash(fail)
-      return undefined
     }
   }
 
@@ -144,33 +154,29 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
   async function choose(index: number): Promise<void> {
     const p = state?.prompt
     if (!p) return
-    const s = await guarded(() => api.note(p.fillId, index), 'Save failed')
-    if (s) accept(s)
+    await guarded(() => api.note(p.fillId, index), accept, 'Save failed')
   }
 
   async function undo(): Promise<void> {
-    const s = await guarded(() => api.undo(), 'Too late to undo')
-    if (s) accept(s)
+    await guarded(() => api.undo(), accept, 'Too late to undo')
   }
 
   async function cancelAll(): Promise<void> {
-    const r = await guarded(() => api.cancelAll(), 'Cancel failed')
-    if (r) accept(r.state)
+    await guarded(() => api.cancelAll(), (r) => accept(r.state), 'Cancel failed')
   }
 
   async function dismissLimit(): Promise<void> {
-    const s = await guarded(() => api.dismissLimit(), 'Failed')
-    if (s) accept(s)
+    await guarded(() => api.dismissLimit(), accept, 'Failed')
   }
 
   async function startRecording(): Promise<void> {
-    if (recording || state?.mode !== 'prompt') return
-    chunks = []
-    recBytes = 0
-    recording = true
+    if (recording || !stateFromServer || state?.mode !== 'prompt' || !state.prompt) return
+    const session: Recording = { fillId: state.prompt.fillId, chunks: [], bytes: 0 }
+    recording = session
     const ok = await bridge.audioControl(true, AudioInputSource.Glasses)
+    if (recording !== session) return
     if (!ok) {
-      recording = false
+      recording = null
       setFlash('Mic unavailable')
       return
     }
@@ -178,24 +184,27 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
   }
 
   async function stopRecording(): Promise<void> {
-    if (!recording) return
-    recording = false
+    const session = recording
+    if (!session) return
+    recording = null
+    const startedOn = connectionVersion
     await bridge.audioControl(false)
-    const total = new Uint8Array(recBytes) // concatenated PCM
+    if (startedOn !== connectionVersion) return
+    const total = new Uint8Array(session.bytes)
     let off = 0
-    for (const c of chunks) {
+    for (const c of session.chunks) {
       total.set(c, off)
       off += c.length
     }
-    chunks = []
-    recBytes = 0
     if (total.length < MIN_PCM_BYTES) return setFlash('Too short, hold longer')
     setFlash('Transcribing...', 20_000)
     try {
-      const r = await api.voice(total, state?.prompt?.fillId)
+      const r = await api.voice(total, session.fillId)
+      if (startedOn !== connectionVersion) return
       accept(r.state)
       setFlash('')
     } catch (e) {
+      if (startedOn !== connectionVersion) return
       if (e instanceof ApiError && e.status === 501) setFlash('Voice is off on the server')
       else if (e instanceof ApiError && e.status === 409) setFlash('Nothing recognized')
       else setFlash('Voice failed')
@@ -204,8 +213,7 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
 
   function stopHardware(): void {
     if (recording) {
-      recording = false
-      chunks = []
+      recording = null
       void bridge.audioControl(false)
     }
   }
@@ -215,9 +223,9 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
     if (ev.audioEvent) {
       if (recording) {
         const pcm = new Uint8Array(ev.audioEvent.audioPcm)
-        recBytes += pcm.length
-        chunks.push(pcm)
-        if (recBytes >= MAX_PCM_BYTES) void stopRecording()
+        recording.bytes += pcm.length
+        recording.chunks.push(pcm)
+        if (recording.bytes >= MAX_PCM_BYTES) void stopRecording()
       }
       return
     }
@@ -265,6 +273,7 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
   })
 
   function dispose(): void {
+    connectionVersion += 1
     stopHardware()
     stopSub?.()
     stopSub = null
@@ -276,8 +285,12 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
 
   return {
     updateSettings(s) {
+      connectionVersion += 1
+      stopHardware()
       api.update(s)
       state = null
+      stateFromServer = false
+      setFlash('')
       connect()
     },
     dispose,

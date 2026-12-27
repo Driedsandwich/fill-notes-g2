@@ -9,21 +9,33 @@ export class JsonlJournal implements Journal {
   readonly file: string
   private appendStart?: number
 
-  constructor(dir: string, private options: { recoverPartialAppends?: boolean } = {}) {
+  constructor(dir: string) {
     this.file = path.join(dir, 'journal.jsonl')
   }
 
   async append(entry: JournalEntry): Promise<void> {
     fs.mkdirSync(path.dirname(this.file), { recursive: true })
-    const line = JSON.stringify(entry) + '\n'
     this.rollbackAppend()
-    if (this.options.recoverPartialAppends) this.appendStart = fs.statSync(this.file, { throwIfNoEntry: false })?.size ?? 0
+    const size = fs.statSync(this.file, { throwIfNoEntry: false })?.size ?? 0
+    const separator = size > 0 && !this.endsWithNewline(size) ? '\n' : ''
+    const line = separator + JSON.stringify(entry) + '\n'
+    this.appendStart = size
     try {
       fs.appendFileSync(this.file, line, { encoding: 'utf8', mode: 0o600 })
       this.appendStart = undefined
     } catch (err) {
       this.rollbackAppend()
       throw err
+    }
+  }
+
+  private endsWithNewline(size: number): boolean {
+    const fd = fs.openSync(this.file, 'r')
+    try {
+      const last = Buffer.alloc(1)
+      return fs.readSync(fd, last, 0, 1, size - 1) === 1 && last[0] === 0x0a
+    } finally {
+      fs.closeSync(fd)
     }
   }
 
@@ -93,7 +105,7 @@ export class NotionJournal implements Journal {
     dir: string,
     private opts: NotionOptions,
   ) {
-    this.local = new JsonlJournal(dir, { recoverPartialAppends: true })
+    this.local = new JsonlJournal(dir)
     this.doFetch = opts.fetchImpl ?? ((u, i) => fetch(u, i))
   }
 

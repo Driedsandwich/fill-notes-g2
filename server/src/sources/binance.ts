@@ -88,26 +88,40 @@ export class BinanceTestnetSource implements FillSource {
   /** One polling round. The first round per symbol is a baseline: history feeds the cost basis but raises no prompt. */
   async pollOnce(): Promise<Fill[]> {
     const emitted: Fill[] = []
+    const failures: string[] = []
     for (const symbol of this.opts.symbols) {
-      const last = this.lastId.get(symbol)
-      const params: Record<string, string | number> = { symbol, limit: 1000 }
-      if (last !== undefined) params.fromId = last + 1
-      const res = await this.signed('GET', '/v3/myTrades', params)
-      if (!res.ok) throw new Error(`myTrades ${symbol} HTTP ${res.status}`)
-      const trades = ((await res.json()) as RawTrade[]).sort((a, b) => a.id - b.id)
-      if (trades.length === 0) {
-        if (last === undefined) this.lastId.set(symbol, 0)
+      let fills: Fill[]
+      try {
+        fills = await this.pollSymbol(symbol)
+      } catch (e) {
+        failures.push(`myTrades ${symbol}: ${(e as Error).message}`)
         continue
       }
-      this.lastId.set(symbol, trades[trades.length - 1]!.id)
-      const merged = mergeByOrder(symbol, trades)
-      for (const m of merged) {
-        const pnl = this.tracker.apply(symbol, m.side, m.qty, m.price)
-        if (last !== undefined) emitted.push({ ...m, pnl, source: 'binance-testnet' })
-      }
+      for (const fill of fills) this.onFill?.(fill)
+      emitted.push(...fills)
     }
-    for (const f of emitted) this.onFill?.(f)
+    if (failures.length) throw new Error(failures.join('; '))
     return emitted
+  }
+
+  private async pollSymbol(symbol: string): Promise<Fill[]> {
+    const last = this.lastId.get(symbol)
+    const params: Record<string, string | number> = { symbol, limit: 1000 }
+    if (last !== undefined) params.fromId = last + 1
+    const res = await this.signed('GET', '/v3/myTrades', params)
+    if (!res.ok) throw new Error(`HTTP ${res.status}`)
+    const trades = ((await res.json()) as RawTrade[]).sort((a, b) => a.id - b.id)
+    if (trades.length === 0) {
+      if (last === undefined) this.lastId.set(symbol, 0)
+      return []
+    }
+    const fills: Fill[] = []
+    for (const trade of mergeByOrder(symbol, trades)) {
+      const pnl = this.tracker.apply(symbol, trade.side, trade.qty, trade.price)
+      if (last !== undefined) fills.push({ ...trade, pnl, source: 'binance-testnet' })
+    }
+    this.lastId.set(symbol, trades[trades.length - 1]!.id)
+    return fills
   }
 
   async start(onFill: (f: Fill) => void): Promise<void> {
@@ -142,17 +156,34 @@ export class BinanceTestnetSource implements FillSource {
   /** DELETE /api/v3/openOrders per symbol. Only called after a human pressed "yes" on the glasses. */
   async cancelAllOpenOrders(): Promise<number> {
     let n = 0
+    const failures: string[] = []
     for (const symbol of this.opts.symbols) {
-      const res = await this.signed('DELETE', '/v3/openOrders', { symbol })
-      if (res.ok) {
-        n += ((await res.json()) as unknown[]).length
-      } else if (res.status === 400) {
-        const body = (await res.json().catch(() => ({}))) as { code?: number }
-        if (body.code !== -2011) throw new Error(`cancel ${symbol} HTTP 400 code ${body.code}`) // -2011 = nothing to cancel
-      } else {
-        throw new Error(`cancel ${symbol} HTTP ${res.status}`)
+      try {
+        n += await this.cancelSymbol(symbol)
+      } catch (e) {
+        failures.push(`cancel ${symbol}: ${(e as Error).message}`)
       }
     }
+    if (failures.length) throw new Error(failures.join('; '))
     return n
+  }
+
+  private async cancelSymbol(symbol: string): Promise<number> {
+    const res = await this.signed('DELETE', '/v3/openOrders', { symbol })
+    if (res.ok) {
+      const cancelled: unknown = await res.json()
+      if (!Array.isArray(cancelled) || cancelled.some((order) =>
+        !Number.isInteger(order?.orderId) && !Number.isInteger(order?.orderListId),
+      )) {
+        throw new Error('invalid response, expected an array of cancelled orders')
+      }
+      return cancelled.length
+    }
+    if (res.status === 400) {
+      const body = (await res.json().catch(() => ({}))) as { code?: number } | null
+      if (body?.code === -2011) return 0 // nothing to cancel
+      throw new Error(`HTTP 400 code ${body?.code}`)
+    }
+    throw new Error(`HTTP ${res.status}`)
   }
 }

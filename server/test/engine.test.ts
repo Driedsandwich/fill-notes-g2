@@ -184,4 +184,32 @@ describe('engine: daily loss limit', () => {
     expect(b.getState().day.pnl).toBe(-250)
     expect(b.getState().mode).toBe('limit')
   })
+
+  it('keeps early losses in the day total after more than 500 live fills', async () => {
+    const { clock, engine } = make()
+    const loss = mkFill({ id: 'early-loss', time: T0, pnl: -250 })
+    await engine.ingest(loss)
+    for (let i = 0; i < 500; i++) {
+      await engine.ingest(mkFill({ id: `buy-${i}`, time: T0, side: 'BUY', pnl: null }))
+    }
+    expect(engine.getState().day).toMatchObject({ pnl: -250, limitHit: true })
+
+    await engine.ingest(loss)
+    expect(engine.getState().day.pnl).toBe(-250)
+    clock.advance(86_400_000)
+    expect(engine.getState().day).toMatchObject({ pnl: 0, limitHit: false })
+  })
+
+  it('restores the day total from more than 500 saved journal rows', async () => {
+    const { engine, journal } = make()
+    for (let i = 0; i < 501; i++) {
+      const fill = mkFill({ id: `saved-${i}`, time: T0, pnl: i === 0 ? -250 : null })
+      const { id, ...trade } = fill
+      await journal.append({ ...trade, fillId: id, reason: 'rebalance', note: '', recordedAt: T0 })
+    }
+
+    await engine.init()
+    expect(engine.getState().day).toMatchObject({ notes: 501, pnl: -250, limitHit: true })
+    expect(engine.getState().mode).toBe('limit')
+  })
 })
