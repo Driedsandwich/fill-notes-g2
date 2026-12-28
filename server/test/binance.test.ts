@@ -91,6 +91,83 @@ describe('BinanceTestnetSource with an injected fetch', () => {
     }
   })
 
+  it('returns later-symbol fills to a polling caller after an earlier symbol recovers', async () => {
+    const symbols = ['BTCUSDT', 'ETHUSDT']
+    let rejectBtc = false
+    const fetchImpl = async (url: string) => {
+      const { searchParams } = new URL(url)
+      const symbol = searchParams.get('symbol')
+      if (!searchParams.has('fromId')) return Response.json([trade(1, 10, '3000', '1', true)])
+      if (rejectBtc && symbol === 'BTCUSDT') return new Response(null, { status: 503 })
+      return Response.json(searchParams.get('fromId') === '2' ? [trade(2, 11, '3250', '1', false)] : [])
+    }
+    const source = new BinanceTestnetSource({ apiKey: 'k', apiSecret: 's', symbols, pollMs: 5000, fetchImpl })
+    expect(await source.pollOnce()).toEqual([])
+    rejectBtc = true
+    await expect(source.pollOnce()).rejects.toThrow(/503/)
+    rejectBtc = false
+
+    expect((await source.pollOnce()).map((fill) => [fill.symbol, fill.pnl])).toEqual([
+      ['BTCUSDT', 250],
+      ['ETHUSDT', 250],
+    ])
+  })
+
+  it('does not offer cancellation before both fills from a successful poll are accounted for', async () => {
+    const clock = new FakeClock(new Date(2026, 10, 24, 12).getTime())
+    let respond!: (response: Response) => void
+    const slowResponse = new Promise<Response>((resolve) => { respond = resolve })
+    let requested!: () => void
+    const requestedSlowSymbol = new Promise<void>((resolve) => { requested = resolve })
+    const cancellations: string[] = []
+    const fetchImpl = async (url: string, init?: RequestInit) => {
+      const { searchParams } = new URL(url)
+      const symbol = searchParams.get('symbol')!
+      if (init?.method === 'DELETE') {
+        cancellations.push(symbol)
+        return Response.json([{ orderId: 42 }])
+      }
+      if (!searchParams.has('fromId')) {
+        return Response.json([trade(1, 10, '3000', '1', true, clock.now())])
+      }
+      if (symbol === 'BTCUSDT') {
+        return Response.json([trade(2, 11, '2750', '1', false, clock.now())])
+      }
+      requested()
+      return slowResponse
+    }
+    const source = new BinanceTestnetSource({
+      apiKey: 'k', apiSecret: 's', symbols: ['BTCUSDT', 'ETHUSDT'], pollMs: 60_000, fetchImpl, clock,
+    })
+    const engine = new Engine({ source, reasoner: rulesReasoner, transcriber: null, journal: new MemJournal(), limitUsd: 200, clock })
+    const ingests: Promise<void>[] = []
+    await source.start((fill) => { ingests.push(engine.ingest(fill)) })
+    const poll = source.pollOnce()
+    try {
+      await requestedSlowSymbol
+      const initial = engine.getState()
+      if (initial.prompt) {
+        await engine.note({ fillId: initial.prompt.fillId, reasonIndex: 0 })
+        clock.advance(5000)
+        await engine.tick()
+      }
+      const whileWaiting = engine.getState()
+      if (whileWaiting.mode === 'limit') await engine.cancelAll()
+      expect({ mode: whileWaiting.mode, pnl: whileWaiting.day.pnl, cancellations }).toEqual({
+        mode: 'idle', pnl: 0, cancellations: [],
+      })
+    } finally {
+      respond(Response.json([trade(2, 12, '3250', '1', false, clock.now())]))
+      source.stop()
+      await poll
+      await Promise.all(ingests)
+    }
+    expect(engine.getState()).toMatchObject({
+      mode: 'prompt', day: { pnl: 0, limitHit: false }, prompt: { symbol: 'BTCUSDT', queued: 1 },
+    })
+    await expect(engine.cancelAll()).rejects.toThrow('daily limit not reached')
+  })
+
   it('cancel-all uses DELETE /openOrders per symbol and counts cancelled orders', async () => {
     const calls: { url: string; method: string }[] = []
     const fetchImpl = async (url: string, init?: RequestInit) => {

@@ -38,6 +38,7 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
   let flashTimer: ReturnType<typeof setTimeout> | null = null
   let created = false
   let last: Screen | null = null
+  let displayedPromptId: string | null = null
   let stopSub: (() => void) | null = null
 
   let recording: Recording | null = null
@@ -49,6 +50,14 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
     if (stateFromServer) return
     state = (saved.state as ServerState | null) ?? state
     scheduleRender()
+    if (state?.mode !== 'prompt' || !api.configured) return
+    const restoredOn = connectionVersion
+    void api.state().then(
+      (live) => {
+        if (restoredOn === connectionVersion && !stateFromServer) accept(live)
+      },
+      () => {},
+    )
   })
 
   // --- serialized bridge access (concurrent calls can break the BLE link) ---
@@ -73,11 +82,15 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
   }
 
   function ctx(): Ctx {
-    return { configured: api.configured, online, flash }
+    const waitingForFill = !stateFromServer && state?.mode === 'prompt'
+    return { configured: api.configured, online, flash: flash || (waitingForFill ? 'Waiting for the server...' : '') }
   }
 
   async function render(): Promise<void> {
-    const sc = buildScreen(state, ctx())
+    const renderedState = state
+    const canRecord = stateFromServer
+    const renderedOn = connectionVersion
+    const sc = buildScreen(renderedState, ctx())
     if (!created) {
       const r = await bridge.createStartUpPageContainer(toCreate(sc))
       if (r !== 0) {
@@ -85,10 +98,7 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
         return
       }
       created = true
-      last = sc
-      return
-    }
-    if (last && last.layout === sc.layout && last.kind === sc.kind) {
+    } else if (last && last.layout === sc.layout && last.kind === sc.kind) {
       // same containers: update only the text that changed, no flicker
       for (let i = 0; i < sc.text.length; i++) {
         const t = sc.text[i]!
@@ -97,11 +107,13 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
           new TextContainerUpgrade({ containerID: t.containerID, containerName: t.containerName, contentOffset: 0, contentLength: 0, content: t.content }),
         )
       }
-      last = sc
+    } else if (!(await bridge.rebuildPageContainer(toRebuild(sc)))) {
       return
     }
-    await bridge.rebuildPageContainer(toRebuild(sc))
     last = sc
+    if (renderedOn === connectionVersion) {
+      displayedPromptId = canRecord && sc.kind === 'prompt' ? renderedState?.prompt?.fillId ?? null : null
+    }
   }
 
   function setFlash(msg: string, ms = 2500): void {
@@ -170,8 +182,8 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
   }
 
   async function startRecording(): Promise<void> {
-    if (recording || !stateFromServer || state?.mode !== 'prompt' || !state.prompt) return
-    const session: Recording = { fillId: state.prompt.fillId, chunks: [], bytes: 0 }
+    if (recording || !displayedPromptId || state?.mode !== 'prompt') return
+    const session: Recording = { fillId: displayedPromptId, chunks: [], bytes: 0 }
     recording = session
     const ok = await bridge.audioControl(true, AudioInputSource.Glasses)
     if (recording !== session) return
@@ -285,12 +297,14 @@ export function startApp(bridge: EvenAppBridge, initial: Settings, ui: SettingsU
 
   return {
     updateSettings(s) {
-      connectionVersion += 1
-      stopHardware()
-      api.update(s)
-      state = null
-      stateFromServer = false
-      setFlash('')
+      if (api.update(s)) {
+        connectionVersion += 1
+        stopHardware()
+        state = null
+        stateFromServer = false
+        displayedPromptId = null
+        setFlash('')
+      }
       connect()
     },
     dispose,
