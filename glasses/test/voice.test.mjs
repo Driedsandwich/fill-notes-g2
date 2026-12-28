@@ -5,13 +5,17 @@ import { OsEventTypeList } from '@evenrealities/even_hub_sdk'
 
 // Load the SDK above before providing the window used by the app's background hooks.
 globalThis.window = {}
+const { Api } = await import('../src/api.ts')
 const { startApp } = await import('../src/app.ts')
 
 const server = 'http://server.invalid'
 const otherServer = 'http://other-server.invalid'
 const pcm = new Uint8Array(3200).fill(42)
 
-function setup(t, stopAudio = Promise.resolve()) {
+function setup(t, stopAudio = Promise.resolve(), {
+  rebuild = async () => true,
+  getState = async () => new Response(null, { status: 503 }),
+} = {}) {
   t.mock.timers.enable({ apis: ['setTimeout'] })
   const streams = new Map()
   const uploads = []
@@ -25,6 +29,7 @@ function setup(t, stopAudio = Promise.resolve()) {
         },
       }))
     }
+    if (url.pathname === '/api/state') return getState()
     assert.equal(url.pathname, '/api/voice')
     uploads.push({ server: url.origin, fillId: url.searchParams.get('fillId'), audio: init.body })
     return Response.json({ error: 'no pending prompt for that fill' }, { status: 404 })
@@ -34,7 +39,7 @@ function setup(t, stopAudio = Promise.resolve()) {
   let version = 0
   const bridge = {
     async createStartUpPageContainer() { return 0 },
-    async rebuildPageContainer() { return true },
+    rebuildPageContainer: rebuild,
     async textContainerUpgrade() { return true },
     async audioControl(enabled) {
       if (!enabled) await stopAudio
@@ -45,7 +50,8 @@ function setup(t, stopAudio = Promise.resolve()) {
       return () => { receive = undefined }
     },
   }
-  const app = startApp(bridge, { server, pair: '424242' }, { status() {} })
+  const start = () => startApp(bridge, { server, pair: '424242' }, { status() {} })
+  let app = start()
   t.after(() => app.dispose())
 
   async function prompt(origin, fillId) {
@@ -57,6 +63,7 @@ function setup(t, stopAudio = Promise.resolve()) {
     }
     streams.get(origin).enqueue(new TextEncoder().encode(`event: state\ndata: ${JSON.stringify(state)}\n\n`))
     await setImmediate()
+    return state
   }
 
   async function record() {
@@ -67,6 +74,10 @@ function setup(t, stopAudio = Promise.resolve()) {
 
   return {
     app, prompt, record, uploads,
+    restart() {
+      app.dispose()
+      app = start()
+    },
     release() { receive({ sysEvent: { eventType: OsEventTypeList.LONG_PRESS_RELEASE_EVENT } }) },
   }
 }
@@ -116,4 +127,72 @@ test('uses live state when a snapshot from the previous server is restored', asy
   await setImmediate()
 
   assert.deepEqual(uploads.map(({ server, fillId }) => ({ server, fillId })), [{ server: otherServer, fillId: 'new-server-fill' }])
+})
+
+test('keeps a recording when the same connection settings are saved again', async (t) => {
+  const { app, prompt, record, release, uploads } = setup(t)
+  await prompt(server, 'same-fill')
+  await record()
+  app.updateSettings({ server, pair: '424242' })
+  await prompt(server, 'same-fill')
+  release()
+  await setImmediate()
+
+  assert.deepEqual(uploads.map(({ server, fillId }) => ({ server, fillId })), [{ server, fillId: 'same-fill' }])
+  assert.deepEqual(uploads[0].audio, pcm)
+})
+
+test('records for the displayed fill while a new glasses page is still loading', async (t) => {
+  const nextPage = Promise.withResolvers()
+  const rebuilding = Promise.withResolvers()
+  const { prompt, record, release, uploads } = setup(t, undefined, {
+    async rebuild(page) {
+      if (page.textObject[0].content.startsWith('next-fill')) {
+        rebuilding.resolve()
+        await nextPage.promise
+      }
+      return true
+    },
+  })
+  t.after(() => nextPage.resolve())
+  await prompt(server, 'visible-fill')
+  await prompt(server, 'next-fill')
+  await rebuilding.promise
+  await record()
+  await prompt(server, 'visible-fill')
+  release()
+  await setImmediate()
+
+  assert.deepEqual(uploads.map(({ server, fillId }) => ({ server, fillId })), [{ server, fillId: 'visible-fill' }])
+  assert.deepEqual(uploads[0].audio, pcm)
+})
+
+test('the voice client still allows the server to choose the first pending fill', async (t) => {
+  t.mock.method(globalThis, 'fetch', async (input, init) => {
+    assert.equal(input, `${server}/api/voice`)
+    assert.equal(init.method, 'POST')
+    assert.deepEqual(init.body, pcm)
+    return Response.json({ text: '利確' })
+  })
+  const api = new Api({ server, pair: '424242' })
+  assert.deepEqual(await api.voice(pcm), { text: '利確' })
+})
+
+test('can record a restored fill when HTTP is ready and the event stream is still waiting', async (t) => {
+  let liveState
+  const { prompt, restart, record, release, uploads } = setup(t, undefined, {
+    getState: async () => Response.json(liveState),
+  })
+  liveState = await prompt(server, 'restored-fill')
+  const snapshot = window.__getStateSnapshot()
+
+  restart()
+  window.__restoreState(snapshot)
+  await setImmediate()
+  await record()
+  release()
+  await setImmediate()
+
+  assert.deepEqual(uploads.map(({ server, fillId }) => ({ server, fillId })), [{ server, fillId: 'restored-fill' }])
+  assert.deepEqual(uploads[0].audio, pcm)
 })

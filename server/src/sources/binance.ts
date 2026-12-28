@@ -94,12 +94,16 @@ export class BinanceTestnetSource implements FillSource {
       try {
         fills = await this.pollSymbol(symbol)
       } catch (e) {
-        failures.push(`myTrades ${symbol}: ${(e as Error).message}`)
+        const failure = `myTrades ${symbol}: ${(e as Error).message}`
+        // Without a subscriber, a rejected call has no way to deliver later symbols' fills.
+        if (!this.onFill) throw new Error(failure)
+        failures.push(failure)
         continue
       }
-      for (const fill of fills) this.onFill?.(fill)
       emitted.push(...fills)
     }
+    // Emit the round together so the daily limit accounts for all of its successful replies.
+    for (const fill of emitted) this.onFill?.(fill)
     if (failures.length) throw new Error(failures.join('; '))
     return emitted
   }

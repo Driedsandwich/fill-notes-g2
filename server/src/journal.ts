@@ -9,7 +9,7 @@ export class JsonlJournal implements Journal {
   readonly file: string
   private appendStart?: number
 
-  constructor(dir: string) {
+  constructor(dir: string, private options: { recoverPartialAppends?: boolean } = {}) {
     this.file = path.join(dir, 'journal.jsonl')
   }
 
@@ -17,9 +17,9 @@ export class JsonlJournal implements Journal {
     fs.mkdirSync(path.dirname(this.file), { recursive: true })
     this.rollbackAppend()
     const size = fs.statSync(this.file, { throwIfNoEntry: false })?.size ?? 0
-    const separator = size > 0 && !this.endsWithNewline(size) ? '\n' : ''
+    const separator = size > 0 && this.needsSeparator(size) ? '\n' : ''
     const line = separator + JSON.stringify(entry) + '\n'
-    this.appendStart = size
+    if (this.options.recoverPartialAppends !== false) this.appendStart = size
     try {
       fs.appendFileSync(this.file, line, { encoding: 'utf8', mode: 0o600 })
       this.appendStart = undefined
@@ -29,11 +29,19 @@ export class JsonlJournal implements Journal {
     }
   }
 
-  private endsWithNewline(size: number): boolean {
-    const fd = fs.openSync(this.file, 'r')
+  private needsSeparator(size: number): boolean {
+    let fd: number
+    try {
+      fd = fs.openSync(this.file, 'r')
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code
+      // A write-only journal can still accept entries, but its trailing byte cannot be checked.
+      if (code === 'EACCES' || code === 'EPERM') return false
+      throw err
+    }
     try {
       const last = Buffer.alloc(1)
-      return fs.readSync(fd, last, 0, 1, size - 1) === 1 && last[0] === 0x0a
+      return fs.readSync(fd, last, 0, 1, size - 1) === 1 && last[0] !== 0x0a
     } finally {
       fs.closeSync(fd)
     }

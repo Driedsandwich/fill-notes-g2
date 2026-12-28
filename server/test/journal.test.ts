@@ -59,6 +59,33 @@ describe('JsonlJournal', () => {
     expect(await journal.readAll()).toEqual([previous, next])
   })
 
+  it('still accepts explicit partial-append recovery configuration', async () => {
+    const journal = new JsonlJournal(path.join(dir, 'explicit-recovery'), { recoverPartialAppends: true })
+    await journal.append(entry())
+    expect(await journal.readAll()).toEqual([entry()])
+  })
+
+  it('appends to an existing journal when only write permission is available', async () => {
+    const journal = new JsonlJournal(path.join(dir, 'write-only'))
+    const previous = entry({ note: '利確' })
+    const next = entry({ fillId: 'f2', note: '押し目で追加' })
+    await journal.append(previous)
+
+    const open = fs.openSync
+    const denyRead = vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
+      if (file === journal.file && flags === 'r') {
+        throw Object.assign(new Error('permission denied'), { code: 'EACCES' })
+      }
+      return open(file, flags, mode)
+    })
+    try {
+      await journal.append(next)
+    } finally {
+      denyRead.mockRestore()
+    }
+    expect(await journal.readAll()).toEqual([previous, next])
+  })
+
   it('preserves the default local journal when a partial append is retried', async () => {
     const journal = new JsonlJournal(path.join(dir, 'partial'))
     const existing = entry()

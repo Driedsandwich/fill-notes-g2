@@ -35,8 +35,11 @@ export class Api {
     this.s = s
   }
 
-  update(s: Settings): void {
+  update(s: Settings): boolean {
+    const previousServer = this.url('')
+    const previousPair = this.s.pair
     this.s = s
+    return this.url('') !== previousServer || s.pair !== previousPair
   }
 
   get configured(): boolean {
@@ -71,8 +74,9 @@ export class Api {
   undo(): Promise<ServerState> {
     return this.call('POST', '/api/undo')
   }
-  voice(pcm: Uint8Array, fillId: string): Promise<{ text: string; state: ServerState }> {
-    return this.call('POST', `/api/voice?fillId=${encodeURIComponent(fillId)}`, pcm as BodyInit, 'application/octet-stream')
+  voice(pcm: Uint8Array, fillId?: string): Promise<{ text: string; state: ServerState }> {
+    const query = fillId ? `?fillId=${encodeURIComponent(fillId)}` : ''
+    return this.call('POST', `/api/voice${query}`, pcm as BodyInit, 'application/octet-stream')
   }
   cancelAll(): Promise<{ cancelled: number; state: ServerState }> {
     return this.call('POST', '/api/limit/cancel-all')
