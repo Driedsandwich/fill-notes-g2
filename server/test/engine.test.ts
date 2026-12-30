@@ -166,6 +166,46 @@ describe('engine: daily loss limit', () => {
     expect(out.state.limit.cancelled).toBe(true)
   })
 
+  it('keeps the daily count when a second confirmation finds no more orders', async () => {
+    const { engine } = make()
+    await loseTo(engine, -250)
+    expect((await engine.cancelAll()).cancelled).toBe(3)
+    await expect(engine.cancelAll()).resolves.toMatchObject({
+      cancelled: 0, state: { limit: { cancelled: true, cancelledCount: 3 } },
+    })
+  })
+
+  it('updates the waiting screen once at local midnight without another fill', async () => {
+    const { clock, engine } = make()
+    await loseTo(engine, -250)
+    await engine.cancelAll()
+    const seen: string[] = []
+    engine.subscribe((s) => seen.push(s.day.date))
+    clock.t = new Date(2026, 10, 25).getTime()
+    await engine.tick()
+    await engine.tick()
+    expect(engine.getState()).toMatchObject({
+      day: { notes: 0, pnl: 0 }, limit: { cancelled: false, cancelledCount: 0 },
+    })
+    expect(seen).toEqual(['2026-11-25'])
+  })
+
+  it('does not dismiss a new day’s limit when yesterday’s cancellation finishes late', async () => {
+    const { clock, engine, source } = make()
+    await loseTo(engine, -250)
+    let finish!: (count: number) => void
+    source.cancelAllOpenOrders = () => new Promise<number>((resolve) => { finish = resolve })
+    const pending = engine.cancelAll()
+    clock.t = new Date(2026, 10, 25).getTime()
+    await engine.ingest(mkFill({ id: 'next', time: clock.now(), pnl: -210 }))
+    await engine.note({ reasonIndex: 0 })
+    await engine.flush()
+    finish(3)
+    await expect(pending).resolves.toMatchObject({
+      cancelled: 3, state: { mode: 'limit', limit: { cancelled: false, cancelledCount: 0 } },
+    })
+  })
+
   it('"not now" hides the limit screen for the day without touching orders', async () => {
     const { engine, source } = make()
     await loseTo(engine, -250)
@@ -198,6 +238,37 @@ describe('engine: daily loss limit', () => {
     expect(engine.getState().day.pnl).toBe(-250)
     clock.advance(86_400_000)
     expect(engine.getState().day).toMatchObject({ pnl: 0, limitHit: false })
+  })
+
+  it.each([-100, 100])('ignores a repeated fill dated %i ms from midnight after a busy rollover', async (offset) => {
+    const { engine, clock } = make()
+    const midnight = new Date(2026, 10, 25).getTime()
+    clock.t = midnight - 1000
+    const time = midnight + offset
+    const loss = mkFill({ id: 'loss', time, pnl: -120 })
+    await engine.ingest(loss)
+    for (let i = 0; i < 501; i++) {
+      await engine.ingest(mkFill({ id: `buy-${i}`, time, side: 'BUY', pnl: null }))
+    }
+    clock.advance(2000)
+    const before = engine.getState()
+    await engine.ingest(loss)
+    expect(engine.getState()).toMatchObject({
+      version: before.version, day: { pnl: offset < 0 ? 0 : -120, limitHit: false },
+    })
+  })
+
+  it('deduplicates by fill ID when a replay changes the timestamp to an adjacent day', async () => {
+    const { engine, journal } = make()
+    for (let i = 0; i < 501; i++) {
+      const { id, ...fill } = mkFill({ id: `saved-${i}`, time: T0, pnl: i === 0 ? -70 : null })
+      await journal.append({ ...fill, fillId: id, reason: 'rebalance', note: '', recordedAt: T0 })
+    }
+    await engine.init()
+
+    const replay = mkFill({ id: 'saved-0', time: new Date(2026, 10, 25, 0, 1).getTime(), pnl: -70 })
+    await engine.ingest(replay)
+    expect(engine.getState()).toMatchObject({ day: { pnl: -70 }, prompt: null })
   })
 
   it('restores the day total from more than 500 saved journal rows', async () => {

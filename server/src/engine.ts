@@ -2,7 +2,7 @@ import { fillLine } from './format.ts'
 import { dayKey, isLimitHit } from './limit.ts'
 import { round } from './pnl.ts'
 import type { Clock, Fill, FillSource, Journal, JournalEntry, Reason, Reasoner, Transcriber } from './types.ts'
-import { systemClock } from './types.ts'
+import { PartialCancellationError, systemClock } from './types.ts'
 
 export const UNDO_WINDOW_MS = 5000
 const MAX_FILLS = 500
@@ -66,7 +66,7 @@ export interface EngineDeps {
 export class Engine {
   private fills: Fill[] = []
   private seenDay: string | null = null
-  private seenToday = new Set<string>()
+  private seenByDay = new Map<string, Set<string>>()
   private pnlByDay = new Map<string, number>()
   private prompts: Prompt[] = []
   private saved: Saved | null = null
@@ -75,8 +75,8 @@ export class Engine {
   private localFlush?: Promise<void>
   private closing = false
   private dismissedDay: string | null = null
-  private cancelledDay: string | null = null
-  private cancelledCount = 0
+  private cancellation = { day: '', count: 0, complete: false }
+  private lastEmittedDay: string
   private version = 0
   private listeners = new Set<(s: PublicState) => void>()
   private clock: Clock
@@ -84,21 +84,37 @@ export class Engine {
 
   constructor(private deps: EngineDeps) {
     this.clock = deps.clock ?? systemClock
+    this.lastEmittedDay = dayKey(this.clock.now())
     this.undoMs = deps.undoWindowMs ?? UNDO_WINDOW_MS
   }
 
   /** Load today's history from the journal so the daily PnL survives a restart. */
   async init(): Promise<void> {
     this.committed = await this.deps.journal.readAll()
-    this.seenDay = dayKey(this.clock.now())
+    this.updateSeenDays()
     for (const e of this.committed) {
       this.recordFill({ id: e.fillId, time: e.time, symbol: e.symbol, side: e.side, qty: e.qty, price: e.price, pnl: e.pnl, source: e.source })
     }
   }
 
+  private updateSeenDays(): void {
+    const now = this.clock.now()
+    const today = dayKey(now)
+    if (this.seenDay === today) return
+    this.seenDay = today
+    // Trades can arrive late or have an exchange timestamp just ahead of the local clock.
+    const days = new Map<string, Set<string>>()
+    for (const offset of [-1, 0, 1]) {
+      const date = new Date(now)
+      const key = dayKey(date.setDate(date.getDate() + offset))
+      days.set(key, this.seenByDay.get(key) ?? new Set())
+    }
+    this.seenByDay = days
+  }
+
   private recordFill(fill: Fill): void {
     const day = dayKey(fill.time)
-    if (day === this.seenDay) this.seenToday.add(fill.id)
+    this.seenByDay.get(day)?.add(fill.id)
     if (fill.pnl !== null) this.pnlByDay.set(day, (this.pnlByDay.get(day) ?? 0) + fill.pnl)
     this.fills.push(fill)
     if (this.fills.length > MAX_FILLS) this.fills.shift()
@@ -112,17 +128,16 @@ export class Engine {
   private emit(): void {
     this.version += 1
     const s = this.getState()
+    this.lastEmittedDay = s.day.date
     for (const l of this.listeners) l(s)
   }
 
   async ingest(fill: Fill): Promise<void> {
-    const today = dayKey(this.clock.now())
-    if (this.seenDay !== today) {
-      // Keep the day's full deduplication window and the recent fills across midnight.
-      this.seenDay = today
-      this.seenToday = new Set(this.fills.filter((f) => dayKey(f.time) === today).map((f) => f.id))
+    this.updateSeenDays()
+    for (const seen of this.seenByDay.values()) {
+      if (seen.has(fill.id)) return
     }
-    if (this.seenToday.has(fill.id) || this.fills.some((f) => f.id === fill.id)) return
+    if (this.fills.some((f) => f.id === fill.id)) return
     const recent = this.fills.slice(-20)
     this.recordFill(fill)
     const reasons = await this.deps.reasoner(fill, recent)
@@ -141,7 +156,7 @@ export class Engine {
     const pnl = this.dayPnl(today)
     const hit = isLimitHit(pnl, this.deps.limitUsd)
     const dismissed = this.dismissedDay === today
-    const cancelled = this.cancelledDay === today
+    const cancelled = this.cancellation.day === today && this.cancellation.complete
     const head = this.prompts[0]
     const notesToday =
       this.committed.filter((e) => dayKey(e.time) === today).length +
@@ -176,7 +191,7 @@ export class Engine {
       saved: this.saved
         ? { fillId: this.saved.entry.fillId, reason: this.saved.entry.reason, expiresAt: this.saved.expiresAt, msLeft: Math.max(0, this.saved.expiresAt - now) }
         : null,
-      limit: { hit, dismissed, cancelled, cancelledCount: this.cancelledCount },
+      limit: { hit, dismissed, cancelled, cancelledCount: cancelled ? this.cancellation.count : 0 },
     }
   }
 
@@ -271,6 +286,7 @@ export class Engine {
     } else if (this.outbox.length) {
       await this.flushOutbox()
     }
+    if (dayKey(this.clock.now()) !== this.lastEmittedDay) this.emit()
     if (!this.closing) void this.deps.journal.sync?.()
   }
 
@@ -306,11 +322,21 @@ export class Engine {
 
   /** Cancel all open testnet orders. Only runs when the limit is hit, and only because a human asked. */
   async cancelAll(): Promise<{ cancelled: number; state: PublicState }> {
-    const pnl = this.dayPnl(dayKey(this.clock.now()))
+    const day = dayKey(this.clock.now())
+    const pnl = this.dayPnl(day)
     if (!isLimitHit(pnl, this.deps.limitUsd)) throw new ConflictError('daily limit not reached')
-    const n = await this.deps.source.cancelAllOpenOrders()
-    this.cancelledDay = dayKey(this.clock.now())
-    this.cancelledCount = n
+    // Keep the confirmed day's tally even if the request finishes after midnight.
+    if (this.cancellation.day !== day) this.cancellation = { day, count: 0, complete: false }
+    const tally = this.cancellation
+    let n: number
+    try {
+      n = await this.deps.source.cancelAllOpenOrders()
+    } catch (err) {
+      if (err instanceof PartialCancellationError) tally.count += err.cancelled
+      throw err
+    }
+    tally.count += n
+    tally.complete = true
     this.emit()
     return { cancelled: n, state: this.getState() }
   }
