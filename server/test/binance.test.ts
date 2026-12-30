@@ -1,3 +1,5 @@
+import type { Fill } from '../src/types.ts'
+import { setImmediate } from 'node:timers/promises'
 import { describe, expect, it } from 'vitest'
 import { Engine } from '../src/engine.ts'
 import { rulesReasoner } from '../src/reasoner.ts'
@@ -91,6 +93,34 @@ describe('BinanceTestnetSource with an injected fetch', () => {
     }
   })
 
+  it('keeps the next fill after a repeated symbol succeeds later in the startup poll', async () => {
+    let firstRequest = true
+    let sold = false
+    const source = new BinanceTestnetSource({
+      apiKey: '', apiSecret: '', symbols: ['BTCUSDT', 'BTCUSDT'], pollMs: 5000,
+      fetchImpl: async (url) => {
+        if (firstRequest) {
+          firstRequest = false
+          return new Response(null, { status: 503 })
+        }
+        const params = new URL(url).searchParams
+        const history = [trade(1, 10, '3000', '1', true)]
+        if (sold) history.push(trade(2, 11, '3250', '1', false))
+        return Response.json(history.filter((t) => t.id >= Number(params.get('fromId'))))
+      },
+    })
+    const received: Fill[] = []
+    try {
+      await source.start((fill) => received.push(fill))
+      expect(received).toEqual([])
+      sold = true
+      await source.pollOnce()
+      expect(received).toMatchObject([{ side: 'SELL', pnl: 250 }])
+    } finally {
+      source.stop()
+    }
+  })
+
   it('returns later-symbol fills to a polling caller after an earlier symbol recovers', async () => {
     const symbols = ['BTCUSDT', 'ETHUSDT']
     let rejectBtc = false
@@ -111,6 +141,79 @@ describe('BinanceTestnetSource with an injected fetch', () => {
       ['BTCUSDT', 250],
       ['ETHUSDT', 250],
     ])
+  })
+
+  it('returns earlier fills once with their original cost basis after a later poll fails', async () => {
+    let fail = true
+    const source = new BinanceTestnetSource({
+      apiKey: 'k', apiSecret: 's', symbols: ['BTCUSDT', 'ETHUSDT'], pollMs: 5000,
+      fetchImpl: async (url) => {
+        const params = new URL(url).searchParams
+        if (!params.has('fromId')) return Response.json([trade(1, 10, '3000', '1', true)])
+        if (fail && params.get('symbol') === 'ETHUSDT') return new Response(null, { status: 503 })
+        return Response.json(params.get('fromId') === '2' ? [trade(2, 11, '2750', '1', false)] : [])
+      },
+    })
+    await source.pollOnce()
+    await expect(source.pollOnce()).rejects.toThrow(/ETHUSDT.*503/)
+    await expect(source.pollOnce()).rejects.toThrow(/ETHUSDT.*503/)
+    fail = false
+    expect((await source.pollOnce()).map((f) => [f.symbol, f.pnl])).toEqual([
+      ['BTCUSDT', -250], ['ETHUSDT', -250],
+    ])
+    expect(await source.pollOnce()).toEqual([])
+  })
+
+  it('establishes a healthy baseline even when an earlier symbol fails on startup', async () => {
+    let first = true
+    const source = new BinanceTestnetSource({
+      apiKey: 'k', apiSecret: 's', symbols: ['BTCUSDT', 'ETHUSDT'], pollMs: 5000,
+      fetchImpl: async (url) => {
+        const params = new URL(url).searchParams
+        if (first && params.get('symbol') === 'BTCUSDT') return new Response(null, { status: 503 })
+        const history = [trade(1, 10, '3000', '1', true)]
+        if (!first) history.push(trade(2, 11, '3200', '1', false))
+        return Response.json(history.filter((t) => t.id >= Number(params.get('fromId'))))
+      },
+    })
+    await expect(source.pollOnce()).rejects.toThrow(/BTCUSDT.*503/)
+    first = false
+    expect((await source.pollOnce()).map((f) => [f.symbol, f.pnl])).toEqual([['ETHUSDT', 200]])
+  })
+
+  it('keeps a later direct poll from overtaking a pending baseline', async () => {
+    let reachedSecondSymbol!: () => void
+    const waiting = new Promise<void>((resolve) => { reachedSecondSymbol = resolve })
+    let releaseSecondSymbol!: () => void
+    const reply = new Promise<void>((resolve) => { releaseSecondSymbol = resolve })
+    let btcCalls = 0
+    let ethCalls = 0
+    const source = new BinanceTestnetSource({
+      apiKey: '', apiSecret: '', symbols: ['BTCUSDT', 'ETHUSDT'], pollMs: 5000,
+      fetchImpl: async (url) => {
+        const params = new URL(url).searchParams
+        if (params.get('symbol') === 'ETHUSDT') {
+          if (++ethCalls === 1) {
+            reachedSecondSymbol()
+            await reply
+          }
+          return Response.json([])
+        }
+        const history = [trade(5, 80, '3000', '1', true)]
+        if (++btcCalls > 1) history.push(trade(6, 81, '3100', '1', false))
+        return Response.json(history.filter((t) => t.id >= Number(params.get('fromId'))))
+      },
+    })
+    const baseline = source.pollOnce()
+    await waiting
+    const next = source.pollOnce()
+    await setImmediate()
+    releaseSecondSymbol()
+
+    const [first, second] = await Promise.all([baseline, next])
+    expect(first).toEqual([])
+    expect(second).toMatchObject([{ side: 'SELL', pnl: 100 }])
+    expect(await source.pollOnce()).toEqual([])
   })
 
   it('does not offer cancellation before both fills from a successful poll are accounted for', async () => {
@@ -178,6 +281,40 @@ describe('BinanceTestnetSource with an injected fetch', () => {
     expect(await src.cancelAllOpenOrders()).toBe(2)
     expect(calls[0]!.method).toBe('DELETE')
     expect(calls[0]!.url).toContain('/api/v3/openOrders?symbol=ETHUSDT')
+  })
+
+  it('counts a repeated cancellation ID only once within its symbol and kind', async () => {
+    const source = new BinanceTestnetSource({
+      apiKey: 'k', apiSecret: 's', symbols: ['BTCUSDT', 'ETHUSDT'], pollMs: 5000,
+      fetchImpl: async () => Response.json([
+        { orderId: 7, orderListId: -1 }, { orderId: 7 }, { orderListId: 7 }, { orderListId: 7 },
+      ]),
+    })
+    expect(await source.cancelAllOpenOrders()).toBe(4)
+  })
+
+  it('shows the total cancelled today after retrying a partially successful cancellation', async () => {
+    const clock = new FakeClock(new Date(2026, 10, 24, 12).getTime())
+    let retry = false
+    const source = new BinanceTestnetSource({
+      apiKey: 'k', apiSecret: 's', symbols: ['BTCUSDT', 'ETHUSDT'], pollMs: 5000, clock,
+      fetchImpl: async (url) => {
+        if (new URL(url).searchParams.get('symbol') === 'BTCUSDT') {
+          return retry ? Response.json({ code: -2011 }, { status: 400 }) : Response.json([{ orderId: 1 }])
+        }
+        return retry ? Response.json([{ orderId: 2 }]) : new Response(null, { status: 503 })
+      },
+    })
+    const engine = new Engine({ source, reasoner: rulesReasoner, transcriber: null, journal: new MemJournal(), limitUsd: 200, clock })
+    await engine.ingest(mkFill({ id: 'loss', time: clock.now(), pnl: -250 }))
+    await engine.note({ reasonIndex: 0 })
+    await engine.flush()
+    await expect(engine.cancelAll()).rejects.toThrow(/ETHUSDT.*503/)
+    expect(engine.getState()).toMatchObject({ mode: 'limit', limit: { cancelled: false, cancelledCount: 0 } })
+    retry = true
+    await expect(engine.cancelAll()).resolves.toMatchObject({
+      cancelled: 1, state: { limit: { cancelled: true, cancelledCount: 2 } },
+    })
   })
 
   it('treats Binance -2011 (nothing to cancel) as zero', async () => {

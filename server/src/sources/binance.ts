@@ -1,6 +1,6 @@
 import crypto from 'node:crypto'
 import type { Clock, FetchLike, Fill, FillSource } from '../types.ts'
-import { systemClock } from '../types.ts'
+import { PartialCancellationError, systemClock } from '../types.ts'
 import { PnlTracker, round } from '../pnl.ts'
 
 export const TESTNET_BASE = 'https://testnet.binance.vision/api'
@@ -73,6 +73,7 @@ export class BinanceTestnetSource implements FillSource {
   private base: string
   private onFill: ((f: Fill) => void) | null = null
   private stopped = false
+  private pollQueue = Promise.resolve()
 
   constructor(private opts: BinanceOptions) {
     this.doFetch = opts.fetchImpl ?? ((u, i) => fetch(u, i))
@@ -86,21 +87,36 @@ export class BinanceTestnetSource implements FillSource {
   }
 
   /** One polling round. The first round per symbol is a baseline: history feeds the cost basis but raises no prompt. */
-  async pollOnce(): Promise<Fill[]> {
-    const emitted: Fill[] = []
+  pollOnce(): Promise<Fill[]> {
+    const round = this.pollQueue.then(() => this.pollRound())
+    this.pollQueue = round.then(() => {}, () => {})
+    return round
+  }
+
+  private async pollRound(): Promise<Fill[]> {
+    const batches = []
     const failures: string[] = []
+    const cursors = new Map(this.lastId)
     for (const symbol of this.opts.symbols) {
-      let fills: Fill[]
       try {
-        fills = await this.pollSymbol(symbol)
+        // Repeated symbols still get another read, using the cursor staged by any earlier read.
+        const cursor = cursors.get(symbol)
+        const batch = await this.pollSymbol(symbol, cursor)
+        cursors.set(symbol, batch.lastId)
+        batches.push({ ...batch, symbol, baseline: cursor === undefined })
       } catch (e) {
-        const failure = `myTrades ${symbol}: ${(e as Error).message}`
-        // Without a subscriber, a rejected call has no way to deliver later symbols' fills.
-        if (!this.onFill) throw new Error(failure)
-        failures.push(failure)
-        continue
+        failures.push(`myTrades ${symbol}: ${(e as Error).message}`)
       }
-      emitted.push(...fills)
+    }
+    const emitted: Fill[] = []
+    for (const { symbol, lastId, trades, baseline } of batches) {
+      // A rejected direct poll can keep baselines, but must retry live trades with the same cost basis.
+      if (!baseline && failures.length && !this.onFill) continue
+      for (const trade of trades) {
+        const pnl = this.tracker.apply(symbol, trade.side, trade.qty, trade.price)
+        if (!baseline) emitted.push({ ...trade, pnl, source: 'binance-testnet' })
+      }
+      this.lastId.set(symbol, lastId)
     }
     // Emit the round together so the daily limit accounts for all of its successful replies.
     for (const fill of emitted) this.onFill?.(fill)
@@ -108,24 +124,13 @@ export class BinanceTestnetSource implements FillSource {
     return emitted
   }
 
-  private async pollSymbol(symbol: string): Promise<Fill[]> {
-    const last = this.lastId.get(symbol)
+  private async pollSymbol(symbol: string, last: number | undefined) {
     const params: Record<string, string | number> = { symbol, limit: 1000 }
     if (last !== undefined) params.fromId = last + 1
     const res = await this.signed('GET', '/v3/myTrades', params)
     if (!res.ok) throw new Error(`HTTP ${res.status}`)
     const trades = ((await res.json()) as RawTrade[]).sort((a, b) => a.id - b.id)
-    if (trades.length === 0) {
-      if (last === undefined) this.lastId.set(symbol, 0)
-      return []
-    }
-    const fills: Fill[] = []
-    for (const trade of mergeByOrder(symbol, trades)) {
-      const pnl = this.tracker.apply(symbol, trade.side, trade.qty, trade.price)
-      if (last !== undefined) fills.push({ ...trade, pnl, source: 'binance-testnet' })
-    }
-    this.lastId.set(symbol, trades[trades.length - 1]!.id)
-    return fills
+    return { lastId: trades.at(-1)?.id ?? last ?? 0, trades: mergeByOrder(symbol, trades) }
   }
 
   async start(onFill: (f: Fill) => void): Promise<void> {
@@ -168,7 +173,7 @@ export class BinanceTestnetSource implements FillSource {
         failures.push(`cancel ${symbol}: ${(e as Error).message}`)
       }
     }
-    if (failures.length) throw new Error(failures.join('; '))
+    if (failures.length) throw new PartialCancellationError(failures.join('; '), n)
     return n
   }
 
@@ -181,7 +186,10 @@ export class BinanceTestnetSource implements FillSource {
       )) {
         throw new Error('invalid response, expected an array of cancelled orders')
       }
-      return cancelled.length
+      const ids = new Set(cancelled.map((order) =>
+        Number.isInteger(order.orderId) ? `order:${order.orderId}` : `list:${order.orderListId}`,
+      ))
+      return ids.size
     }
     if (res.status === 400) {
       const body = (await res.json().catch(() => ({}))) as { code?: number } | null

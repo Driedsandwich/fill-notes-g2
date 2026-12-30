@@ -43,6 +43,12 @@ export interface Journal {
   flush?(): Promise<void>
 }
 
+export class PartialCancellationError extends Error {
+  constructor(message: string, readonly cancelled: number) {
+    super(message)
+  }
+}
+
 /** Where fills come from. `start` pushes each *new* fill to `onFill`. */
 export interface FillSource {
   readonly name: FillSourceName
