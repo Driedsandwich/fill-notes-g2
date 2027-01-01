@@ -36,7 +36,8 @@ export class JsonlJournal implements Journal {
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code
       // A write-only journal can still accept entries, but its trailing byte cannot be checked.
-      if (code === 'EACCES' || code === 'EPERM') return false
+      // A blank line is harmless; joining a partial row would lose the new entry.
+      if (code === 'EACCES' || code === 'EPERM') return true
       throw err
     }
     try {
