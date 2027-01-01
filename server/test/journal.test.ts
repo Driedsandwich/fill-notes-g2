@@ -70,6 +70,7 @@ describe('JsonlJournal', () => {
     const previous = entry({ note: '利確' })
     const next = entry({ fillId: 'f2', note: '押し目で追加' })
     await journal.append(previous)
+    fs.truncateSync(journal.file, fs.statSync(journal.file).size - 1)
 
     const open = fs.openSync
     const denyRead = vi.spyOn(fs, 'openSync').mockImplementation((file, flags, mode) => {
